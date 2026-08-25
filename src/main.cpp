@@ -1,0 +1,700 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiManager.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <Update.h>
+#include <Preferences.h>
+#include <functional>
+#include <time.h>
+
+#include "settings.h"
+#include "web_pages.h"
+
+// ---------------------------------------------------------------------------
+// Hardware
+// ---------------------------------------------------------------------------
+// HC-SR501 PIR module
+//   VCC -> 3V3
+//   GND -> GND
+//   OUT -> GPIO4 (RTC-capable pin; also usable as a plain digital input here.
+//                 Kept on GPIO4 so this project can be switched to a
+//                 deep-sleep / ext0 RTC wake design later without rewiring.)
+static const uint8_t PIR_PIN = 4;
+
+static const char *FW_VERSION = "1.0.0";
+static const char *AP_NAME_PREFIX = "MotionSensor-Setup";
+static const char *AP_PASSWORD = "motionsetup"; // portal Wi-Fi password (min 8 chars)
+
+// Onboard status LED: solid while motion is active, slow blink while Wi-Fi is
+// down. GPIO8 is the onboard LED on many ESP32-C3 dev boards; change if yours
+// differs (or wire an external LED here).
+static const uint8_t STATUS_LED_PIN = 8;
+static const bool STATUS_LED_ACTIVE_LOW = true;
+
+// Reboot automatically if Wi-Fi or MQTT stays down for this long, so the
+// device recovers from a wedged state without manual intervention.
+static const uint32_t WATCHDOG_TIMEOUT_MS = 5UL * 60UL * 1000UL;
+
+static const int MOTION_HISTORY_SIZE = 20;
+
+// ---------------------------------------------------------------------------
+// Globals
+// ---------------------------------------------------------------------------
+Settings settings;
+String deviceSlug; // e.g. motion-sensor-a1b2c3, used for MQTT topics + mDNS + AP name
+
+WebServer server(80);
+WiFiClient wifiClient;
+PubSubClient mqttClient(wifiClient);
+
+bool motionActive = false;
+bool pirRawLast = false;
+uint32_t motionCount = 0;
+int64_t lastMotionStartMs = -1;   // millis() timestamp of last rising edge, -1 = never
+uint32_t pendingClearAtMs = 0;    // when we're allowed to clear motionActive (extra hold)
+bool clearPending = false;
+
+uint32_t lastMqttAttemptMs = 0;
+uint32_t lastMqttPublishMs = 0;
+
+uint32_t motionHistory[MOTION_HISTORY_SIZE]; // millis() at each motion start, ring buffer
+int motionHistoryCount = 0;
+int motionHistoryHead = 0;
+
+uint32_t dailyMotionCount = 0;
+int32_t lastResetDayNum = -1;
+
+uint32_t wifiDownSinceMs = 0;
+uint32_t mqttDownSinceMs = 0;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+String makeSlug(const String &name) {
+  String s = name;
+  s.toLowerCase();
+  String out;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (isalnum((unsigned char)c)) out += c;
+    else if (out.length() && out[out.length() - 1] != '-') out += '-';
+  }
+  while (out.length() && out[out.length() - 1] == '-') out.remove(out.length() - 1);
+  if (out.length() == 0) out = "motion-sensor";
+
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  char suffix[7];
+  snprintf(suffix, sizeof(suffix), "%02x%02x%02x", mac[3], mac[4], mac[5]);
+  out += "-";
+  out += suffix;
+  return out;
+}
+
+String htmlPage(const char *pageProgmem) {
+  String page = FPSTR(pageProgmem);
+  page.replace("%STYLE%", FPSTR(PAGE_STYLE));
+  return page;
+}
+
+bool ensureAuth() {
+  if (settings.webUser.length() == 0) return true;
+  if (!server.authenticate(settings.webUser.c_str(), settings.webPass.c_str())) {
+    server.requestAuthentication();
+    return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// MQTT / Home Assistant
+// ---------------------------------------------------------------------------
+String topicAvailability() { return deviceSlug + "/status"; }
+String topicMotionState()  { return deviceSlug + "/motion/state"; }
+String topicRssiState()    { return deviceSlug + "/rssi/state"; }
+String topicUptimeState()  { return deviceSlug + "/uptime/state"; }
+String topicCountState()   { return deviceSlug + "/count/state"; }
+String topicCountTodayState() { return deviceSlug + "/count_today/state"; }
+String topicRestartCmd()   { return deviceSlug + "/restart/set"; }
+
+void publishOneDiscovery(const String &component, const String &objectId,
+                          std::function<void(JsonDocument &)> fill) {
+  JsonDocument doc;
+  doc["unique_id"] = deviceSlug + "_" + objectId;
+  doc["availability_topic"] = topicAvailability();
+  doc["payload_available"] = "online";
+  doc["payload_not_available"] = "offline";
+
+  JsonObject dev = doc["device"].to<JsonObject>();
+  JsonArray ids = dev["identifiers"].to<JsonArray>();
+  ids.add(deviceSlug);
+  dev["name"] = settings.deviceName;
+  dev["manufacturer"] = "DIY";
+  dev["model"] = "HC-SR501 + ESP32-C3";
+  dev["sw_version"] = FW_VERSION;
+
+  fill(doc);
+
+  String topic = String("homeassistant/") + component + "/" + deviceSlug + "/" + objectId + "/config";
+  String payload;
+  serializeJson(doc, payload);
+  mqttClient.publish(topic.c_str(), payload.c_str(), true);
+}
+
+void publishDiscovery() {
+  if (!mqttClient.connected()) return;
+
+  publishOneDiscovery("binary_sensor", "motion", [&](JsonDocument &d) {
+    d["name"] = "Motion";
+    d["device_class"] = "motion";
+    d["state_topic"] = topicMotionState();
+    d["payload_on"] = "ON";
+    d["payload_off"] = "OFF";
+  });
+
+  publishOneDiscovery("sensor", "rssi", [&](JsonDocument &d) {
+    d["name"] = "Wi-Fi Signal";
+    d["device_class"] = "signal_strength";
+    d["unit_of_measurement"] = "dBm";
+    d["state_topic"] = topicRssiState();
+    d["entity_category"] = "diagnostic";
+  });
+
+  publishOneDiscovery("sensor", "uptime", [&](JsonDocument &d) {
+    d["name"] = "Uptime";
+    d["device_class"] = "duration";
+    d["unit_of_measurement"] = "s";
+    d["state_topic"] = topicUptimeState();
+    d["entity_category"] = "diagnostic";
+  });
+
+  publishOneDiscovery("sensor", "count", [&](JsonDocument &d) {
+    d["name"] = "Motion Count";
+    d["state_topic"] = topicCountState();
+    d["icon"] = "mdi:motion-sensor";
+    d["state_class"] = "total_increasing";
+  });
+
+  publishOneDiscovery("sensor", "count_today", [&](JsonDocument &d) {
+    d["name"] = "Motion Count Today";
+    d["state_topic"] = topicCountTodayState();
+    d["icon"] = "mdi:motion-sensor";
+    d["state_class"] = "total_increasing";
+  });
+
+  publishOneDiscovery("button", "restart", [&](JsonDocument &d) {
+    d["name"] = "Restart";
+    d["command_topic"] = topicRestartCmd();
+    d["payload_press"] = "PRESS";
+    d["entity_category"] = "config";
+    d["device_class"] = "restart";
+  });
+}
+
+void publishMotionState() {
+  if (!mqttClient.connected()) return;
+  mqttClient.publish(topicMotionState().c_str(), motionActive ? "ON" : "OFF", true);
+}
+
+void publishPeriodic() {
+  if (!mqttClient.connected()) return;
+  mqttClient.publish(topicRssiState().c_str(), String(WiFi.RSSI()).c_str(), true);
+  mqttClient.publish(topicUptimeState().c_str(), String(millis() / 1000).c_str(), true);
+  mqttClient.publish(topicCountState().c_str(), String(motionCount).c_str(), true);
+  mqttClient.publish(topicCountTodayState().c_str(), String(dailyMotionCount).c_str(), true);
+}
+
+void onMqttMessage(char *topic, byte *payload, unsigned int length) {
+  String t(topic);
+  String msg;
+  msg.reserve(length);
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+
+  if (t == topicRestartCmd() && msg == "PRESS") {
+    ESP.restart();
+  }
+}
+
+void mqttReconnect() {
+  if (settings.mqttHost.length() == 0) return;
+  if (mqttClient.connected()) return;
+  if (millis() - lastMqttAttemptMs < 5000) return;
+  lastMqttAttemptMs = millis();
+
+  mqttClient.setServer(settings.mqttHost.c_str(), settings.mqttPort);
+
+  String willTopic = topicAvailability();
+  bool ok;
+  if (settings.mqttUser.length()) {
+    ok = mqttClient.connect(deviceSlug.c_str(), settings.mqttUser.c_str(), settings.mqttPass.c_str(),
+                             willTopic.c_str(), 0, true, "offline");
+  } else {
+    ok = mqttClient.connect(deviceSlug.c_str(), willTopic.c_str(), 0, true, "offline");
+  }
+
+  if (ok) {
+    mqttClient.publish(willTopic.c_str(), "online", true);
+    mqttClient.subscribe(topicRestartCmd().c_str());
+    publishDiscovery();
+    publishMotionState();
+    publishPeriodic();
+    Serial.println("[MQTT] connected");
+  } else {
+    Serial.printf("[MQTT] connect failed, rc=%d\n", mqttClient.state());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PIR handling (polled each loop; state changes are on the order of seconds,
+// so no interrupt is needed)
+// ---------------------------------------------------------------------------
+void handlePir() {
+  bool raw = digitalRead(PIR_PIN) == HIGH;
+
+  if (raw && !pirRawLast) {
+    // rising edge: motion just started
+    motionCount++;
+    dailyMotionCount++;
+    lastMotionStartMs = millis();
+    motionHistory[motionHistoryHead] = lastMotionStartMs;
+    motionHistoryHead = (motionHistoryHead + 1) % MOTION_HISTORY_SIZE;
+    if (motionHistoryCount < MOTION_HISTORY_SIZE) motionHistoryCount++;
+    clearPending = false;
+    if (!motionActive) {
+      motionActive = true;
+      publishMotionState();
+      Serial.println("[PIR] motion START");
+    }
+  } else if (!raw && pirRawLast) {
+    // falling edge: PIR output dropped, schedule clearing after extra hold
+    pendingClearAtMs = millis() + settings.extraHoldMs;
+    clearPending = true;
+  }
+
+  if (clearPending && !raw && (int32_t)(millis() - pendingClearAtMs) >= 0) {
+    clearPending = false;
+    if (motionActive) {
+      motionActive = false;
+      publishMotionState();
+      Serial.println("[PIR] motion CLEAR");
+    }
+  }
+
+  pirRawLast = raw;
+}
+
+// ---------------------------------------------------------------------------
+// Status LED
+// ---------------------------------------------------------------------------
+void setLed(bool on) {
+  bool level = STATUS_LED_ACTIVE_LOW ? !on : on;
+  digitalWrite(STATUS_LED_PIN, level ? HIGH : LOW);
+}
+
+void updateLed() {
+  static uint32_t lastBlinkMs = 0;
+  static bool blinkState = false;
+  if (WiFi.status() != WL_CONNECTED) {
+    if (millis() - lastBlinkMs > 500) {
+      lastBlinkMs = millis();
+      blinkState = !blinkState;
+      setLed(blinkState);
+    }
+  } else {
+    setLed(motionActive);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wi-Fi / MQTT watchdog: reboot if either stays down too long, so the device
+// self-recovers from a wedged connection without manual intervention.
+// ---------------------------------------------------------------------------
+void checkWatchdog() {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wifiDownSinceMs == 0) wifiDownSinceMs = millis();
+    else if (millis() - wifiDownSinceMs > WATCHDOG_TIMEOUT_MS) {
+      Serial.println("[Watchdog] Wi-Fi down too long, restarting");
+      ESP.restart();
+    }
+  } else {
+    wifiDownSinceMs = 0;
+  }
+
+  if (settings.mqttHost.length() > 0) {
+    if (!mqttClient.connected()) {
+      if (mqttDownSinceMs == 0) mqttDownSinceMs = millis();
+      else if (millis() - mqttDownSinceMs > WATCHDOG_TIMEOUT_MS) {
+        Serial.println("[Watchdog] MQTT down too long, restarting");
+        ESP.restart();
+      }
+    } else {
+      mqttDownSinceMs = 0;
+    }
+  } else {
+    mqttDownSinceMs = 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Daily motion counter (resets at local midnight, once NTP time is known)
+// ---------------------------------------------------------------------------
+bool timeSynced() {
+  return time(nullptr) > 1700000000; // sanity check that NTP has synced
+}
+
+void checkDailyReset() {
+  if (!timeSynced()) return;
+  time_t local = time(nullptr) + (int32_t)settings.utcOffsetHours * 3600;
+  int32_t dayNum = local / 86400;
+  if (lastResetDayNum == -1) {
+    lastResetDayNum = dayNum; // first sync after boot: don't reset, count is already 0
+  } else if (dayNum != lastResetDayNum) {
+    lastResetDayNum = dayNum;
+    dailyMotionCount = 0;
+    if (mqttClient.connected()) {
+      mqttClient.publish(topicCountTodayState().c_str(), "0", true);
+    }
+    Serial.println("[Daily] motion counter reset");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Web server: API
+// ---------------------------------------------------------------------------
+void handleApiStatus() {
+  JsonDocument doc;
+  doc["device"] = deviceSlug;
+  doc["fw"] = FW_VERSION;
+  doc["motion"] = motionActive;
+  doc["lastMotionAgoMs"] = lastMotionStartMs < 0 ? -1 : (int64_t)millis() - lastMotionStartMs;
+  doc["uptimeMs"] = (uint32_t)millis();
+  doc["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+  doc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "";
+  doc["mqttConfigured"] = settings.mqttHost.length() > 0;
+  doc["mqttConnected"] = mqttClient.connected();
+  doc["motionCount"] = motionCount;
+  doc["motionCountToday"] = dailyMotionCount;
+  doc["freeHeap"] = ESP.getFreeHeap();
+
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+void handleApiHistory() {
+  JsonDocument doc;
+  JsonArray arr = doc["agoMs"].to<JsonArray>();
+  uint32_t now = millis();
+  for (int i = 0; i < motionHistoryCount; i++) {
+    int idx = (motionHistoryHead - 1 - i + MOTION_HISTORY_SIZE) % MOTION_HISTORY_SIZE;
+    arr.add(now - motionHistory[idx]);
+  }
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+void handleApiGetSettings() {
+  if (!ensureAuth()) return;
+  JsonDocument doc;
+  doc["deviceName"] = settings.deviceName;
+  doc["extraHoldMs"] = settings.extraHoldMs;
+  doc["mqttHost"] = settings.mqttHost;
+  doc["mqttPort"] = settings.mqttPort;
+  doc["mqttUser"] = settings.mqttUser;
+  doc["webUser"] = settings.webUser;
+  doc["utcOffsetHours"] = settings.utcOffsetHours;
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+void handleApiPostSettings() {
+  if (!ensureAuth()) return;
+  if (!server.hasArg("plain")) {
+    server.send(400, "text/plain", "missing body");
+    return;
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, server.arg("plain"));
+  if (err) {
+    server.send(400, "text/plain", "bad json");
+    return;
+  }
+
+  if (doc["deviceName"].is<const char*>() && strlen(doc["deviceName"]) > 0)
+    settings.deviceName = doc["deviceName"].as<String>();
+  if (doc["extraHoldMs"].is<uint32_t>())
+    settings.extraHoldMs = doc["extraHoldMs"].as<uint32_t>();
+  if (doc["mqttHost"].is<const char*>())
+    settings.mqttHost = doc["mqttHost"].as<String>();
+  if (doc["mqttPort"].is<uint16_t>() && doc["mqttPort"].as<int>() > 0)
+    settings.mqttPort = doc["mqttPort"].as<uint16_t>();
+  if (doc["mqttUser"].is<const char*>())
+    settings.mqttUser = doc["mqttUser"].as<String>();
+  if (doc["mqttPass"].is<const char*>() && strlen(doc["mqttPass"]) > 0)
+    settings.mqttPass = doc["mqttPass"].as<String>();
+  if (doc["webUser"].is<const char*>())
+    settings.webUser = doc["webUser"].as<String>();
+  if (doc["webPass"].is<const char*>() && strlen(doc["webPass"]) > 0)
+    settings.webPass = doc["webPass"].as<String>();
+  if (doc["utcOffsetHours"].is<int8_t>())
+    settings.utcOffsetHours = doc["utcOffsetHours"].as<int8_t>();
+
+  saveSettings(settings);
+
+  // Re-apply MQTT connection with new settings.
+  if (mqttClient.connected()) mqttClient.disconnect();
+  lastMqttAttemptMs = 0;
+
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleApiSettingsExport() {
+  if (!ensureAuth()) return;
+  JsonDocument doc;
+  doc["deviceName"] = settings.deviceName;
+  doc["extraHoldMs"] = settings.extraHoldMs;
+  doc["mqttHost"] = settings.mqttHost;
+  doc["mqttPort"] = settings.mqttPort;
+  doc["mqttUser"] = settings.mqttUser;
+  doc["mqttPass"] = settings.mqttPass;
+  doc["webUser"] = settings.webUser;
+  doc["webPass"] = settings.webPass;
+  doc["utcOffsetHours"] = settings.utcOffsetHours;
+  String out;
+  serializeJson(doc, out);
+  server.sendHeader("Content-Disposition", "attachment; filename=\"" + deviceSlug + "-settings.json\"");
+  server.send(200, "application/json", out);
+}
+
+void handleApiSettingsImport() {
+  if (!ensureAuth()) return;
+  if (!server.hasArg("plain")) {
+    server.send(400, "text/plain", "missing body");
+    return;
+  }
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, server.arg("plain"));
+  if (err) {
+    server.send(400, "text/plain", "bad json");
+    return;
+  }
+
+  if (doc["deviceName"].is<const char*>()) settings.deviceName = doc["deviceName"].as<String>();
+  if (doc["extraHoldMs"].is<uint32_t>()) settings.extraHoldMs = doc["extraHoldMs"].as<uint32_t>();
+  if (doc["mqttHost"].is<const char*>()) settings.mqttHost = doc["mqttHost"].as<String>();
+  if (doc["mqttPort"].is<uint16_t>()) settings.mqttPort = doc["mqttPort"].as<uint16_t>();
+  if (doc["mqttUser"].is<const char*>()) settings.mqttUser = doc["mqttUser"].as<String>();
+  if (doc["mqttPass"].is<const char*>()) settings.mqttPass = doc["mqttPass"].as<String>();
+  if (doc["webUser"].is<const char*>()) settings.webUser = doc["webUser"].as<String>();
+  if (doc["webPass"].is<const char*>()) settings.webPass = doc["webPass"].as<String>();
+  if (doc["utcOffsetHours"].is<int8_t>()) settings.utcOffsetHours = doc["utcOffsetHours"].as<int8_t>();
+
+  saveSettings(settings);
+  if (mqttClient.connected()) mqttClient.disconnect();
+  lastMqttAttemptMs = 0;
+
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleApiRestart() {
+  if (!ensureAuth()) return;
+  server.send(200, "application/json", "{\"ok\":true}");
+  delay(300);
+  ESP.restart();
+}
+
+void handleApiResetWifi() {
+  if (!ensureAuth()) return;
+  server.send(200, "application/json", "{\"ok\":true}");
+  delay(300);
+  factoryReset();
+}
+
+// Firmware upload (OTA)
+void handleUpdateUpload() {
+  HTTPUpload &upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    Serial.printf("[OTA] start: %s\n", upload.filename.c_str());
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+      Update.printError(Serial);
+    }
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+      Update.printError(Serial);
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (Update.end(true)) {
+      Serial.printf("[OTA] success: %u bytes\n", upload.totalSize);
+    } else {
+      Update.printError(Serial);
+    }
+  }
+}
+
+void handleUpdateResult() {
+  if (!ensureAuth()) return;
+  bool ok = !Update.hasError();
+  server.send(ok ? 200 : 500, "text/plain", ok ? "OK" : "Update failed");
+  if (ok) {
+    delay(500);
+    ESP.restart();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Web server: pages
+// ---------------------------------------------------------------------------
+void setupWebServer() {
+  server.on("/", HTTP_GET, []() {
+    server.send(200, "text/html", htmlPage(DASHBOARD_HTML));
+  });
+
+  server.on("/settings", HTTP_GET, []() {
+    if (!ensureAuth()) return;
+    server.send(200, "text/html", htmlPage(SETTINGS_HTML));
+  });
+
+  server.on("/update", HTTP_GET, []() {
+    if (!ensureAuth()) return;
+    server.send(200, "text/html", htmlPage(UPDATE_HTML));
+  });
+
+  server.on("/api/status", HTTP_GET, handleApiStatus);
+  server.on("/api/history", HTTP_GET, handleApiHistory);
+  server.on("/api/settings", HTTP_GET, handleApiGetSettings);
+  server.on("/api/settings", HTTP_POST, handleApiPostSettings);
+  server.on("/api/settings/export", HTTP_GET, handleApiSettingsExport);
+  server.on("/api/settings/import", HTTP_POST, handleApiSettingsImport);
+  server.on("/api/restart", HTTP_POST, handleApiRestart);
+  server.on("/api/reset-wifi", HTTP_POST, handleApiResetWifi);
+
+  server.on("/update", HTTP_POST, handleUpdateResult, handleUpdateUpload);
+
+  server.onNotFound([]() {
+    server.send(404, "text/plain", "Not found");
+  });
+
+  server.begin();
+}
+
+// ---------------------------------------------------------------------------
+// Wi-Fi provisioning
+// ---------------------------------------------------------------------------
+bool shouldSaveWifiConfig = false;
+void saveWifiConfigCallback() { shouldSaveWifiConfig = true; }
+
+void setupWifi() {
+  char nameBuf[40];
+  char hostBuf[64];
+  char portBuf[6];
+  char userBuf[40];
+  char passBuf[40];
+
+  settings.deviceName.toCharArray(nameBuf, sizeof(nameBuf));
+  settings.mqttHost.toCharArray(hostBuf, sizeof(hostBuf));
+  snprintf(portBuf, sizeof(portBuf), "%u", settings.mqttPort);
+  settings.mqttUser.toCharArray(userBuf, sizeof(userBuf));
+  settings.mqttPass.toCharArray(passBuf, sizeof(passBuf));
+
+  WiFiManagerParameter p_name("name", "Device name", nameBuf, sizeof(nameBuf));
+  WiFiManagerParameter p_host("mhost", "MQTT broker host", hostBuf, sizeof(hostBuf));
+  WiFiManagerParameter p_port("mport", "MQTT broker port", portBuf, sizeof(portBuf));
+  WiFiManagerParameter p_user("muser", "MQTT username", userBuf, sizeof(userBuf));
+  WiFiManagerParameter p_pass("mpass", "MQTT password", passBuf, sizeof(passBuf));
+
+  WiFiManager wm;
+  wm.setSaveConfigCallback(saveWifiConfigCallback);
+  wm.addParameter(&p_name);
+  wm.addParameter(&p_host);
+  wm.addParameter(&p_port);
+  wm.addParameter(&p_user);
+  wm.addParameter(&p_pass);
+  wm.setConfigPortalTimeout(300);
+
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  char apName[40];
+  snprintf(apName, sizeof(apName), "%s-%02X%02X", AP_NAME_PREFIX, mac[4], mac[5]);
+
+  Serial.printf("[WiFi] starting autoConnect, portal AP: %s\n", apName);
+  bool ok = wm.autoConnect(apName, AP_PASSWORD);
+  if (!ok) {
+    Serial.println("[WiFi] failed to connect / portal timed out, restarting");
+    ESP.restart();
+  }
+
+  if (shouldSaveWifiConfig) {
+    settings.deviceName = String(p_name.getValue());
+    settings.mqttHost = String(p_host.getValue());
+    settings.mqttPort = (uint16_t)String(p_port.getValue()).toInt();
+    if (settings.mqttPort == 0) settings.mqttPort = 1883;
+    settings.mqttUser = String(p_user.getValue());
+    String newPass = String(p_pass.getValue());
+    if (newPass.length()) settings.mqttPass = newPass;
+    saveSettings(settings);
+  }
+
+  Serial.print("[WiFi] connected, IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+// ---------------------------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\n[Boot] Motion sensor starting");
+
+  pinMode(PIR_PIN, INPUT);
+  pirRawLast = digitalRead(PIR_PIN) == HIGH;
+
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  setLed(false);
+
+  loadSettings(settings);
+
+  setupWifi();
+  configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+
+  deviceSlug = makeSlug(settings.deviceName);
+  Serial.printf("[Boot] device slug: %s\n", deviceSlug.c_str());
+
+  if (MDNS.begin(deviceSlug.c_str())) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.printf("[mDNS] http://%s.local/\n", deviceSlug.c_str());
+  }
+
+  mqttClient.setBufferSize(1024);
+  mqttClient.setCallback(onMqttMessage);
+
+  setupWebServer();
+  Serial.println("[Boot] web server ready");
+}
+
+void loop() {
+  server.handleClient();
+
+  if (settings.mqttHost.length() > 0) {
+    if (!mqttClient.connected()) {
+      mqttReconnect();
+    } else {
+      mqttClient.loop();
+    }
+  }
+
+  handlePir();
+  updateLed();
+  checkWatchdog();
+  checkDailyReset();
+
+  if (mqttClient.connected() && millis() - lastMqttPublishMs > 30000) {
+    lastMqttPublishMs = millis();
+    publishPeriodic();
+  }
+}
