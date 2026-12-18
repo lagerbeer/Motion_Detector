@@ -134,3 +134,7 @@ curl -F "firmware=@.pio/build/esp32-c3-devkitm-1/firmware.bin" http://<device-ip
 | `include/settings.h` | the settings struct and the table of sensitivity levels |
 | `include/web_pages.h` | HTML, CSS and JS for the dashboard, settings and update pages |
 | `docs/` | README screenshots |
+
+## License
+
+[MIT](LICENSE) © 2026 lagerbeer
