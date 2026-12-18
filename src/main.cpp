@@ -17,7 +17,8 @@
 // Hardware
 // ---------------------------------------------------------------------------
 // HC-SR501 PIR module
-//   VCC -> 3V3
+//   VCC -> 5V  (the module's regulator wants 4.5-20 V; on 3V3 it false-triggers.
+//               Its OUT pin is still 3.3 V, so it is safe for the ESP32-C3.)
 //   GND -> GND
 //   OUT -> GPIO4 (RTC-capable pin; also usable as a plain digital input here.
 //                 Kept on GPIO4 so this project can be switched to a
