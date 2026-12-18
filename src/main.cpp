@@ -24,7 +24,7 @@
 //                 deep-sleep / ext0 RTC wake design later without rewiring.)
 static const uint8_t PIR_PIN = 4;
 
-static const char *FW_VERSION = "1.0.0";
+static const char *FW_VERSION = "1.1.0";
 static const char *AP_NAME_PREFIX = "MotionSensor-Setup";
 static const char *AP_PASSWORD = "motionsetup"; // portal Wi-Fi password (min 8 chars)
 
@@ -52,7 +52,10 @@ PubSubClient mqttClient(wifiClient);
 
 bool motionActive = false;
 bool pirRawLast = false;
+bool pirRawNow = false;
 uint32_t motionCount = 0;
+uint32_t filteredCount = 0;   // PIR pulses rejected by the sensitivity filter
+uint32_t filteredToday = 0;
 int64_t lastMotionStartMs = -1;   // millis() timestamp of last rising edge, -1 = never
 uint32_t pendingClearAtMs = 0;    // when we're allowed to clear motionActive (extra hold)
 bool clearPending = false;
@@ -119,6 +122,9 @@ String topicUptimeState()  { return deviceSlug + "/uptime/state"; }
 String topicCountState()   { return deviceSlug + "/count/state"; }
 String topicCountTodayState() { return deviceSlug + "/count_today/state"; }
 String topicRestartCmd()   { return deviceSlug + "/restart/set"; }
+String topicSensState()    { return deviceSlug + "/sensitivity/state"; }
+String topicSensCmd()      { return deviceSlug + "/sensitivity/set"; }
+String topicFilteredTodayState() { return deviceSlug + "/filtered_today/state"; }
 
 void publishOneDiscovery(const String &component, const String &objectId,
                           std::function<void(JsonDocument &)> fill) {
@@ -185,6 +191,26 @@ void publishDiscovery() {
     d["state_class"] = "total_increasing";
   });
 
+  publishOneDiscovery("number", "sensitivity", [&](JsonDocument &d) {
+    d["name"] = "Sensitivity";
+    d["icon"] = "mdi:tune-vertical";
+    d["state_topic"] = topicSensState();
+    d["command_topic"] = topicSensCmd();
+    d["min"] = 1;
+    d["max"] = SENS_LEVELS;
+    d["step"] = 1;
+    d["mode"] = "slider";
+    d["entity_category"] = "config";
+  });
+
+  publishOneDiscovery("sensor", "filtered_today", [&](JsonDocument &d) {
+    d["name"] = "Filtered Triggers Today";
+    d["state_topic"] = topicFilteredTodayState();
+    d["icon"] = "mdi:filter-outline";
+    d["state_class"] = "total_increasing";
+    d["entity_category"] = "diagnostic";
+  });
+
   publishOneDiscovery("button", "restart", [&](JsonDocument &d) {
     d["name"] = "Restart";
     d["command_topic"] = topicRestartCmd();
@@ -205,6 +231,12 @@ void publishPeriodic() {
   mqttClient.publish(topicUptimeState().c_str(), String(millis() / 1000).c_str(), true);
   mqttClient.publish(topicCountState().c_str(), String(motionCount).c_str(), true);
   mqttClient.publish(topicCountTodayState().c_str(), String(dailyMotionCount).c_str(), true);
+  mqttClient.publish(topicFilteredTodayState().c_str(), String(filteredToday).c_str(), true);
+}
+
+void publishSensitivity() {
+  if (!mqttClient.connected() || settings.sensLevel == 0) return; // custom has no slider value
+  mqttClient.publish(topicSensState().c_str(), String(settings.sensLevel).c_str(), true);
 }
 
 void onMqttMessage(char *topic, byte *payload, unsigned int length) {
@@ -215,6 +247,12 @@ void onMqttMessage(char *topic, byte *payload, unsigned int length) {
 
   if (t == topicRestartCmd() && msg == "PRESS") {
     ESP.restart();
+  } else if (t == topicSensCmd()) {
+    if (applySensitivityLevel(settings, (int)lroundf(msg.toFloat()))) {
+      saveSettings(settings);
+      Serial.printf("[MQTT] sensitivity set to %u\n", settings.sensLevel);
+    }
+    publishSensitivity();
   }
 }
 
@@ -238,7 +276,9 @@ void mqttReconnect() {
   if (ok) {
     mqttClient.publish(willTopic.c_str(), "online", true);
     mqttClient.subscribe(topicRestartCmd().c_str());
+    mqttClient.subscribe(topicSensCmd().c_str());
     publishDiscovery();
+    publishSensitivity();
     publishMotionState();
     publishPeriodic();
     Serial.println("[MQTT] connected");
@@ -251,27 +291,80 @@ void mqttReconnect() {
 // PIR handling (polled each loop; state changes are on the order of seconds,
 // so no interrupt is needed)
 // ---------------------------------------------------------------------------
+// False-trigger filter: a PIR pulse only "counts" once the output has stayed
+// HIGH for minPulseMs, and motion only starts once pulsesRequired counted
+// pulses have been seen within pulseWindowS. Once motion is active, every
+// counted pulse keeps it active. Pulses that don't lead to motion are tallied
+// as "filtered" so the setting can be tuned from the dashboard.
+uint32_t pulseStartMs = 0;
+bool pulseQualified = false;   // current HIGH pulse has passed the min-length test
+bool pulseCounted = false;     // current HIGH pulse started or extended motion
+bool pulseInWarmup = true;     // current pulse began during the post-boot warm-up
+bool warmedUp = false;
+uint32_t recentPulses[MAX_PULSES_REQUIRED];
+int recentPulseHead = 0;
+
+int pulsesWithinWindow(uint32_t now) {
+  uint32_t windowMs = (uint32_t)settings.pulseWindowS * 1000UL;
+  int n = 0;
+  for (int i = 0; i < MAX_PULSES_REQUIRED; i++) {
+    uint32_t t = recentPulses[i];
+    if (t != 0 && now - t <= windowMs) n++;
+  }
+  return n;
+}
+
 void handlePir() {
   bool raw = digitalRead(PIR_PIN) == HIGH;
+  uint32_t now = millis();
+  pirRawNow = raw;
+  if (!warmedUp && now >= (uint32_t)settings.warmupS * 1000UL) warmedUp = true;
 
   if (raw && !pirRawLast) {
-    // rising edge: motion just started
-    motionCount++;
-    dailyMotionCount++;
-    lastMotionStartMs = millis();
-    motionHistory[motionHistoryHead] = lastMotionStartMs;
-    motionHistoryHead = (motionHistoryHead + 1) % MOTION_HISTORY_SIZE;
-    if (motionHistoryCount < MOTION_HISTORY_SIZE) motionHistoryCount++;
-    clearPending = false;
-    if (!motionActive) {
-      motionActive = true;
-      publishMotionState();
-      Serial.println("[PIR] motion START");
+    // rising edge: a PIR pulse begins (not yet trusted)
+    pulseStartMs = now;
+    pulseQualified = false;
+    pulseCounted = false;
+    pulseInWarmup = !warmedUp;
+    if (motionActive) clearPending = false;
+  }
+
+  // Pulses that began during the post-boot warm-up are never trusted.
+  if (raw && !pulseQualified && !pulseInWarmup && now - pulseStartMs >= settings.minPulseMs) {
+    pulseQualified = true;
+    recentPulses[recentPulseHead] = now | 1; // |1 so a timestamp is never 0 (= empty slot)
+    recentPulseHead = (recentPulseHead + 1) % MAX_PULSES_REQUIRED;
+
+    if (motionActive || settings.pulsesRequired <= 1 ||
+        pulsesWithinWindow(now) >= settings.pulsesRequired) {
+      pulseCounted = true;
+      motionCount++;
+      dailyMotionCount++;
+      lastMotionStartMs = now;
+      motionHistory[motionHistoryHead] = now;
+      motionHistoryHead = (motionHistoryHead + 1) % MOTION_HISTORY_SIZE;
+      if (motionHistoryCount < MOTION_HISTORY_SIZE) motionHistoryCount++;
+      clearPending = false;
+      if (!motionActive) {
+        motionActive = true;
+        publishMotionState();
+        Serial.println("[PIR] motion START");
+      }
     }
-  } else if (!raw && pirRawLast) {
-    // falling edge: PIR output dropped, schedule clearing after extra hold
-    pendingClearAtMs = millis() + settings.extraHoldMs;
-    clearPending = true;
+  }
+
+  if (!raw && pirRawLast) {
+    // falling edge
+    if (!pulseCounted) {
+      filteredCount++;
+      filteredToday++;
+      Serial.printf("[PIR] pulse filtered (%lu ms)\n", (unsigned long)(now - pulseStartMs));
+    }
+    if (motionActive) {
+      // schedule clearing after the extra hold
+      pendingClearAtMs = now + settings.extraHoldMs;
+      clearPending = true;
+    }
   }
 
   if (clearPending && !raw && (int32_t)(millis() - pendingClearAtMs) >= 0) {
@@ -354,6 +447,7 @@ void checkDailyReset() {
   } else if (dayNum != lastResetDayNum) {
     lastResetDayNum = dayNum;
     dailyMotionCount = 0;
+    filteredToday = 0;
     if (mqttClient.connected()) {
       mqttClient.publish(topicCountTodayState().c_str(), "0", true);
     }
@@ -377,6 +471,12 @@ void handleApiStatus() {
   doc["mqttConnected"] = mqttClient.connected();
   doc["motionCount"] = motionCount;
   doc["motionCountToday"] = dailyMotionCount;
+  doc["pirRaw"] = pirRawNow;
+  doc["filteredCount"] = filteredCount;
+  doc["filteredToday"] = filteredToday;
+  doc["sensLevel"] = settings.sensLevel;
+  doc["warmupLeftS"] = !warmedUp && millis() < (uint32_t)settings.warmupS * 1000UL
+                         ? ((uint32_t)settings.warmupS * 1000UL - millis()) / 1000 + 1 : 0;
   doc["freeHeap"] = ESP.getFreeHeap();
 
   String out;
@@ -397,9 +497,38 @@ void handleApiHistory() {
   server.send(200, "application/json", out);
 }
 
+void addFilterJson(JsonDocument &doc) {
+  doc["sensLevel"] = settings.sensLevel;
+  doc["minPulseMs"] = settings.minPulseMs;
+  doc["pulsesRequired"] = settings.pulsesRequired;
+  doc["pulseWindowS"] = settings.pulseWindowS;
+  doc["warmupS"] = settings.warmupS;
+}
+
+// Reads the sensitivity filter fields from a settings/import body. A level of
+// 1..10 applies that preset; 0 means custom and takes the explicit values.
+void readFilterJson(JsonDocument &doc) {
+  if (doc["minPulseMs"].is<int>())     settings.minPulseMs = constrain(doc["minPulseMs"].as<int>(), 0, 10000);
+  if (doc["pulsesRequired"].is<int>()) settings.pulsesRequired = constrain(doc["pulsesRequired"].as<int>(), 1, MAX_PULSES_REQUIRED);
+  if (doc["pulseWindowS"].is<int>())   settings.pulseWindowS = constrain(doc["pulseWindowS"].as<int>(), 0, 600);
+  if (doc["warmupS"].is<int>())        settings.warmupS = constrain(doc["warmupS"].as<int>(), 0, 600);
+  if (doc["sensLevel"].is<int>()) {
+    int lvl = doc["sensLevel"].as<int>();
+    if (!applySensitivityLevel(settings, lvl)) settings.sensLevel = 0;
+  }
+  sanitizeFilter(settings);
+}
+
 void handleApiGetSettings() {
   if (!ensureAuth()) return;
   JsonDocument doc;
+  JsonArray presets = doc["presets"].to<JsonArray>();
+  for (int i = 0; i < SENS_LEVELS; i++) {
+    JsonArray p = presets.add<JsonArray>();
+    p.add(SENS_PRESETS[i].minPulseMs);
+    p.add(SENS_PRESETS[i].pulses);
+    p.add(SENS_PRESETS[i].windowS);
+  }
   doc["deviceName"] = settings.deviceName;
   doc["extraHoldMs"] = settings.extraHoldMs;
   doc["mqttHost"] = settings.mqttHost;
@@ -407,6 +536,7 @@ void handleApiGetSettings() {
   doc["mqttUser"] = settings.mqttUser;
   doc["webUser"] = settings.webUser;
   doc["utcOffsetHours"] = settings.utcOffsetHours;
+  addFilterJson(doc);
   String out;
   serializeJson(doc, out);
   server.send(200, "application/json", out);
@@ -444,8 +574,10 @@ void handleApiPostSettings() {
     settings.webPass = doc["webPass"].as<String>();
   if (doc["utcOffsetHours"].is<int8_t>())
     settings.utcOffsetHours = doc["utcOffsetHours"].as<int8_t>();
+  readFilterJson(doc);
 
   saveSettings(settings);
+  publishSensitivity();
 
   // Re-apply MQTT connection with new settings.
   if (mqttClient.connected()) mqttClient.disconnect();
@@ -466,6 +598,7 @@ void handleApiSettingsExport() {
   doc["webUser"] = settings.webUser;
   doc["webPass"] = settings.webPass;
   doc["utcOffsetHours"] = settings.utcOffsetHours;
+  addFilterJson(doc);
   String out;
   serializeJson(doc, out);
   server.sendHeader("Content-Disposition", "attachment; filename=\"" + deviceSlug + "-settings.json\"");
@@ -495,6 +628,7 @@ void handleApiSettingsImport() {
   if (doc["webUser"].is<const char*>()) settings.webUser = doc["webUser"].as<String>();
   if (doc["webPass"].is<const char*>()) settings.webPass = doc["webPass"].as<String>();
   if (doc["utcOffsetHours"].is<int8_t>()) settings.utcOffsetHours = doc["utcOffsetHours"].as<int8_t>();
+  readFilterJson(doc);
 
   saveSettings(settings);
   if (mqttClient.connected()) mqttClient.disconnect();

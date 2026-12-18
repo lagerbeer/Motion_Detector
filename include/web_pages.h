@@ -36,6 +36,11 @@ static const char PAGE_STYLE[] PROGMEM = R"rawliteral(
     width:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--border);
     background:var(--bg);color:var(--text);font-size:.95rem;}
   input[type=file]{width:100%;}
+  input[type=range]{width:100%;margin-top:6px;accent-color:var(--accent);}
+  .scale{display:flex;justify-content:space-between;color:var(--muted);font-size:.75rem;}
+  .big{font-size:1.05rem;font-weight:700;color:var(--text);}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;}
+  .grid3 label{margin-top:8px;}
   button,.btn{cursor:pointer;border:none;border-radius:8px;padding:10px 16px;
       font-size:.9rem;font-weight:600;background:var(--accent);color:#fff;margin-top:16px;}
   button.secondary{background:transparent;color:var(--accent);border:1px solid var(--accent);}
@@ -69,6 +74,9 @@ static const char DASHBOARD_HTML[] PROGMEM = R"rawliteral(
   <div class="card">
     <div class="row"><span class="label">Motion events (today)</span><span class="val" id="countToday">-</span></div>
     <div class="row"><span class="label">Motion events (total)</span><span class="val" id="count">-</span></div>
+    <div class="row"><span class="label">Filtered false triggers (today / total)</span><span class="val" id="filtered">-</span></div>
+    <div class="row"><span class="label">Sensitivity</span><span class="val"><a id="sens" href="/settings#sensitivity" style="color:var(--accent);text-decoration:none;">-</a></span></div>
+    <div class="row"><span class="label">PIR output (raw)</span><span class="val" id="pirRaw">-</span></div>
     <div class="row"><span class="label">Uptime</span><span class="val" id="uptime">-</span></div>
     <div class="row"><span class="label">Wi-Fi signal</span><span class="val" id="rssi">-</span></div>
     <div class="row"><span class="label">IP address</span><span class="val" id="ip">-</span></div>
@@ -114,6 +122,10 @@ async function refresh(){
     document.getElementById('lastMotion').textContent = 'Last motion: ' + fmtAgo(d.lastMotionAgoMs);
     document.getElementById('count').textContent = d.motionCount;
     document.getElementById('countToday').textContent = d.motionCountToday;
+    document.getElementById('filtered').textContent = d.filteredToday + ' / ' + d.filteredCount;
+    document.getElementById('sens').textContent = d.sensLevel ? d.sensLevel + ' / 10' : 'custom';
+    document.getElementById('pirRaw').textContent = d.warmupLeftS > 0
+      ? 'warming up (' + d.warmupLeftS + 's)' : (d.pirRaw ? 'HIGH' : 'low');
     document.getElementById('uptime').textContent = fmtDur(d.uptimeMs);
     document.getElementById('rssi').textContent = d.rssi + ' dBm';
     document.getElementById('ip').textContent = d.ip;
@@ -168,6 +180,27 @@ static const char SETTINGS_HTML[] PROGMEM = R"rawliteral(
     <label>Extra motion hold time (seconds)</label>
     <input type="number" id="extraHoldS" min="0" max="3600">
     <div class="hint">Keeps the "motion" state active this many extra seconds after the PIR output goes low.</div>
+
+    <h3 style="margin-top:24px;" id="sensitivity">Motion sensitivity</h3>
+    <label>Sensitivity: <span class="big" id="sensVal">-</span></label>
+    <input type="range" id="sensLevel" min="1" max="10" step="1">
+    <div class="scale"><span>1 &middot; least sensitive</span><span>10 &middot; every trigger</span></div>
+    <div class="hint" id="sensDesc"></div>
+    <label style="display:flex;align-items:center;gap:8px;color:var(--text);">
+      <input type="checkbox" id="custom"> Custom values</label>
+    <div class="grid3">
+      <div><label>Min pulse (ms)</label><input type="number" id="minPulseMs" min="0" max="10000" step="50"></div>
+      <div><label>Pulses needed</label><input type="number" id="pulsesRequired" min="1" max="8"></div>
+      <div><label>Within (s)</label><input type="number" id="pulseWindowS" min="0" max="600"></div>
+    </div>
+    <div class="hint">A PIR pulse counts only once the output stays HIGH for the minimum time.
+      Motion starts only after the given number of counted pulses within the window.
+      Rejected pulses show as "filtered false triggers" on the dashboard, so you can tune this.
+      The module's own sensitivity knob still sets its hardware range.</div>
+
+    <label>Ignore sensor after boot (seconds)</label>
+    <input type="number" id="warmupS" min="0" max="600">
+    <div class="hint">The HC-SR501 gives random triggers for about a minute after power-up.</div>
 
     <label>UTC offset (hours)</label>
     <input type="number" id="utcOffset" min="-12" max="14">
@@ -225,13 +258,45 @@ async function load(){
   mqttUser.value = d.mqttUser;
   webUser.value = d.webUser;
   utcOffset.value = d.utcOffsetHours;
+  presets = d.presets;
+  warmupS.value = d.warmupS;
+  minPulseMs.value = d.minPulseMs; pulsesRequired.value = d.pulsesRequired; pulseWindowS.value = d.pulseWindowS;
+  custom.checked = d.sensLevel === 0;
+  sensLevel.value = d.sensLevel || 10;
+  showSens();
 }
+let presets = [];
+function describe(ms, n, w){
+  const pulse = ms > 0 ? 'lasting at least ' + (ms/1000) + ' s' : '';
+  if(n <= 1) return ms > 0 ? 'Motion on any PIR pulse ' + pulse + '; shorter glitches are ignored.'
+                           : 'Every PIR pulse counts as motion (no filtering).';
+  return 'Motion only after ' + n + ' PIR pulses' + (pulse ? ' ' + pulse : '') + ' within ' + w + ' s.';
+}
+function showSens(){
+  const isCustom = custom.checked;
+  [minPulseMs, pulsesRequired, pulseWindowS].forEach(el => el.disabled = !isCustom);
+  sensLevel.disabled = isCustom;
+  if(!isCustom && presets.length){
+    const p = presets[sensLevel.value - 1];
+    minPulseMs.value = p[0]; pulsesRequired.value = p[1]; pulseWindowS.value = p[2];
+  }
+  sensVal.textContent = isCustom ? 'custom' : sensLevel.value + ' / 10';
+  sensDesc.textContent = describe(+minPulseMs.value||0, +pulsesRequired.value||1, +pulseWindowS.value||0);
+}
+sensLevel.addEventListener('input', showSens);
+custom.addEventListener('change', showSens);
+[minPulseMs, pulsesRequired, pulseWindowS].forEach(el => el.addEventListener('input', showSens));
 document.getElementById('form').addEventListener('submit', async (e)=>{
   e.preventDefault();
   const body = {
     deviceName: deviceName.value,
     extraHoldMs: (parseInt(extraHoldS.value)||0) * 1000,
     utcOffsetHours: parseInt(utcOffset.value)||0,
+    sensLevel: custom.checked ? 0 : parseInt(sensLevel.value),
+    minPulseMs: parseInt(minPulseMs.value)||0,
+    pulsesRequired: parseInt(pulsesRequired.value)||1,
+    pulseWindowS: parseInt(pulseWindowS.value)||0,
+    warmupS: parseInt(warmupS.value)||0,
     mqttHost: mqttHost.value,
     mqttPort: parseInt(mqttPort.value)||1883,
     mqttUser: mqttUser.value,
