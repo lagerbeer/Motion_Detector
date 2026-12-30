@@ -25,7 +25,7 @@
 //                 deep-sleep / ext0 RTC wake design later without rewiring.)
 static const uint8_t PIR_PIN = 4;
 
-static const char *FW_VERSION = "1.1.1";
+static const char *FW_VERSION = "1.1.2";
 static const char *AP_NAME_PREFIX = "MotionSensor-Setup";
 static const char *AP_PASSWORD = "motionsetup"; // portal Wi-Fi password (min 8 chars)
 
@@ -335,7 +335,7 @@ void handlePir() {
   // Pulses that began during the post-boot warm-up are never trusted.
   if (raw && !pulseQualified && !pulseInWarmup && now - pulseStartMs >= settings.minPulseMs) {
     pulseQualified = true;
-    recentPulses[recentPulseHead] = now | 1; // |1 so a timestamp is never 0 (= empty slot)
+    recentPulses[recentPulseHead] = now ? now : 1; // 0 = empty slot; must never be later than now
     recentPulseHead = (recentPulseHead + 1) % MAX_PULSES_REQUIRED;
 
     if (motionActive || settings.pulsesRequired <= 1 ||
