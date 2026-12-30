@@ -88,6 +88,8 @@ Enter your MQTT broker on the Settings page. With the Mosquitto add-on, that's t
 | Wi-Fi Signal, Uptime | diagnostic sensors |
 | Restart | button |
 
+The Home Assistant identity is fixed the first time the device starts, so renaming it later keeps the same entities and automations. A factory reset clears it.
+
 MQTT topics start with `motion-sensor-xxxxxx/`. For example, `<slug>/motion/state` is `ON` or `OFF`, and `<slug>/status` is `online` or `offline` (set as the MQTT last will).
 
 ## Web API

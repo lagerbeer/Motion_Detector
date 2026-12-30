@@ -25,7 +25,7 @@
 //                 deep-sleep / ext0 RTC wake design later without rewiring.)
 static const uint8_t PIR_PIN = 4;
 
-static const char *FW_VERSION = "1.1.0";
+static const char *FW_VERSION = "1.1.1";
 static const char *AP_NAME_PREFIX = "MotionSensor-Setup";
 static const char *AP_PASSWORD = "motionsetup"; // portal Wi-Fi password (min 8 chars)
 
@@ -45,7 +45,7 @@ static const int MOTION_HISTORY_SIZE = 20;
 // Globals
 // ---------------------------------------------------------------------------
 Settings settings;
-String deviceSlug; // e.g. motion-sensor-a1b2c3, used for MQTT topics + mDNS + AP name
+String deviceSlug; // e.g. motion-sensor-a1b2c3, used for MQTT topics and Home Assistant IDs
 
 WebServer server(80);
 WiFiClient wifiClient;
@@ -63,6 +63,7 @@ bool clearPending = false;
 
 uint32_t lastMqttAttemptMs = 0;
 uint32_t lastMqttPublishMs = 0;
+uint32_t mqttConnects = 0;        // successful connections since boot; more than 1 means drops
 
 uint32_t motionHistory[MOTION_HISTORY_SIZE]; // millis() at each motion start, ring buffer
 int motionHistoryCount = 0;
@@ -275,6 +276,7 @@ void mqttReconnect() {
   }
 
   if (ok) {
+    mqttConnects++;
     mqttClient.publish(willTopic.c_str(), "online", true);
     mqttClient.subscribe(topicRestartCmd().c_str());
     mqttClient.subscribe(topicSensCmd().c_str());
@@ -466,6 +468,7 @@ void handleApiStatus() {
   doc["motion"] = motionActive;
   doc["lastMotionAgoMs"] = lastMotionStartMs < 0 ? -1 : (int64_t)millis() - lastMotionStartMs;
   doc["uptimeMs"] = (uint32_t)millis();
+  doc["mqttDrops"] = mqttConnects ? mqttConnects - 1 : 0;
   doc["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
   doc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "";
   doc["mqttConfigured"] = settings.mqttHost.length() > 0;
@@ -795,17 +798,26 @@ void setup() {
   loadSettings(settings);
 
   setupWifi();
+  // Mains powered: power saving delays traffic by up to seconds and drops MQTT.
+  WiFi.setSleep(false);
   configTime(0, 0, "pool.ntp.org", "time.nist.gov");
 
-  deviceSlug = makeSlug(settings.deviceName);
+  if (settings.mqttId.length() == 0) {
+    settings.mqttId = makeSlug(settings.deviceName);
+    saveSettings(settings);
+  }
+  deviceSlug = settings.mqttId;
   Serial.printf("[Boot] device slug: %s\n", deviceSlug.c_str());
 
-  if (MDNS.begin(deviceSlug.c_str())) {
+  String hostname = makeSlug(settings.deviceName);
+  if (MDNS.begin(hostname.c_str())) {
     MDNS.addService("http", "tcp", 80);
-    Serial.printf("[mDNS] http://%s.local/\n", deviceSlug.c_str());
+    Serial.printf("[mDNS] http://%s.local/\n", hostname.c_str());
   }
 
   mqttClient.setBufferSize(1024);
+  mqttClient.setKeepAlive(30);     // ride out short WiFi interruptions
+  mqttClient.setSocketTimeout(5);  // the sensor is not read while this waits
   mqttClient.setCallback(onMqttMessage);
 
   setupWebServer();

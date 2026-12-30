@@ -4,6 +4,8 @@
 // Persisted (NVS) device configuration.
 struct Settings {
   String deviceName   = "motion-sensor";
+  String mqttId       = "";   // topic prefix and Home Assistant ID, fixed at first boot so
+                              // that renaming the device doesn't create a new one there
   String mqttHost     = "";
   uint16_t mqttPort   = 1883;
   String mqttUser     = "";

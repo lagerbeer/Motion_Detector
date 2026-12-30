@@ -9,6 +9,7 @@ void loadSettings(Settings &s) {
   Preferences prefs;
   prefs.begin(NVS_NAMESPACE, true); // read-only
   s.deviceName  = prefs.getString("name", s.deviceName);
+  s.mqttId      = prefs.getString("mid", s.mqttId);
   s.mqttHost    = prefs.getString("mhost", s.mqttHost);
   s.mqttPort    = prefs.getUShort("mport", s.mqttPort);
   s.mqttUser    = prefs.getString("muser", s.mqttUser);
@@ -30,6 +31,7 @@ void saveSettings(const Settings &s) {
   Preferences prefs;
   prefs.begin(NVS_NAMESPACE, false); // read-write
   prefs.putString("name", s.deviceName);
+  prefs.putString("mid", s.mqttId);
   prefs.putString("mhost", s.mqttHost);
   prefs.putUShort("mport", s.mqttPort);
   prefs.putString("muser", s.mqttUser);
