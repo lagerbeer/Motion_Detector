@@ -25,7 +25,7 @@
 //                 deep-sleep / ext0 RTC wake design later without rewiring.)
 static const uint8_t PIR_PIN = 4;
 
-static const char *FW_VERSION = "1.1.3";
+static const char *FW_VERSION = "1.1.4";
 static const char *AP_NAME_PREFIX = "MotionSensor-Setup";
 static const char *AP_PASSWORD = "motionsetup"; // portal Wi-Fi password (min 8 chars)
 
@@ -221,6 +221,42 @@ void publishDiscovery() {
     d["entity_category"] = "config";
     d["device_class"] = "restart";
   });
+}
+
+// Lowercase letters, digits and single dashes, as used in topics and entity IDs.
+String cleanMqttId(const String &in) {
+  String out;
+  for (size_t i = 0; i < in.length() && out.length() < 48; i++) {
+    char c = tolower((unsigned char)in[i]);
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out += c;
+    else if (out.length() && !out.endsWith("-")) out += '-';
+  }
+  while (out.endsWith("-")) out.remove(out.length() - 1);
+  return out;
+}
+
+// Moves the device to a new MQTT ID. Home Assistant sees that as a new device,
+// so the old one's retained messages are removed first. The caller saves the
+// settings and drops the connection, which then reopens under the new ID.
+void changeMqttId(const String &newId) {
+  if (mqttClient.connected()) {
+    static const char *const ENTITIES[] = {
+      "binary_sensor/%s/motion", "sensor/%s/rssi", "sensor/%s/uptime", "sensor/%s/count",
+      "sensor/%s/count_today", "sensor/%s/filtered_today", "number/%s/sensitivity", "button/%s/restart"};
+    for (const char *entity : ENTITIES) {
+      String topic = String("homeassistant/") + entity + "/config";
+      topic.replace("%s", deviceSlug);
+      mqttClient.publish(topic.c_str(), "", true);
+    }
+    for (const String &topic : {topicMotionState(), topicRssiState(), topicUptimeState(), topicCountState(),
+                                topicCountTodayState(), topicFilteredTodayState(), topicSensState(),
+                                topicAvailability()}) {
+      mqttClient.publish(topic.c_str(), "", true);
+    }
+  }
+  Serial.printf("[MQTT] ID changed from %s to %s\n", deviceSlug.c_str(), newId.c_str());
+  settings.mqttId = newId;
+  deviceSlug = newId;
 }
 
 void publishMotionState() {
@@ -536,6 +572,7 @@ void handleApiGetSettings() {
     p.add(SENS_PRESETS[i].windowS);
   }
   doc["deviceName"] = settings.deviceName;
+  doc["mqttId"] = settings.mqttId;
   doc["extraHoldMs"] = settings.extraHoldMs;
   doc["mqttHost"] = settings.mqttHost;
   doc["mqttPort"] = settings.mqttPort;
@@ -562,6 +599,11 @@ void handleApiPostSettings() {
     return;
   }
 
+  // Not part of export/import: a copied ID would make two devices collide.
+  if (doc["mqttId"].is<const char*>()) {
+    String id = cleanMqttId(doc["mqttId"].as<String>());
+    if (id.length() && id != deviceSlug) changeMqttId(id);
+  }
   if (doc["deviceName"].is<const char*>() && strlen(doc["deviceName"]) > 0)
     settings.deviceName = doc["deviceName"].as<String>();
   if (doc["extraHoldMs"].is<uint32_t>())

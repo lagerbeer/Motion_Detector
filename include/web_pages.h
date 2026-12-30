@@ -177,6 +177,10 @@ static const char SETTINGS_HTML[] PROGMEM = R"rawliteral(
     <label>Device name</label>
     <input type="text" id="deviceName" maxlength="32">
 
+    <label>MQTT ID (must be different on every detector)</label>
+    <input type="text" id="mqttId" maxlength="48" autocapitalize="off" spellcheck="false">
+    <p>Changing this creates a new device in Home Assistant and removes the old one. Automations need to be pointed at the new one.</p>
+
     <label>Extra motion hold time (seconds)</label>
     <input type="number" id="extraHoldS" min="0" max="3600">
     <div class="hint">Keeps the "motion" state active this many extra seconds after the PIR output goes low.</div>
@@ -252,6 +256,7 @@ async function load(){
   const r = await fetch('/api/settings', {cache:'no-store'});
   const d = await r.json();
   deviceName.value = d.deviceName;
+  mqttId.value = d.mqttId;
   extraHoldS.value = Math.round(d.extraHoldMs/1000);
   mqttHost.value = d.mqttHost;
   mqttPort.value = d.mqttPort;
@@ -290,6 +295,7 @@ document.getElementById('form').addEventListener('submit', async (e)=>{
   e.preventDefault();
   const body = {
     deviceName: deviceName.value,
+    mqttId: mqttId.value,
     extraHoldMs: (parseInt(extraHoldS.value)||0) * 1000,
     utcOffsetHours: parseInt(utcOffset.value)||0,
     sensLevel: custom.checked ? 0 : parseInt(sensLevel.value),
