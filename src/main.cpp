@@ -25,7 +25,7 @@
 //                 deep-sleep / ext0 RTC wake design later without rewiring.)
 static const uint8_t PIR_PIN = 4;
 
-static const char *FW_VERSION = "1.1.2";
+static const char *FW_VERSION = "1.1.3";
 static const char *AP_NAME_PREFIX = "MotionSensor-Setup";
 static const char *AP_PASSWORD = "motionsetup"; // portal Wi-Fi password (min 8 chars)
 
@@ -73,6 +73,7 @@ uint32_t dailyMotionCount = 0;
 int32_t lastResetDayNum = -1;
 
 uint32_t wifiDownSinceMs = 0;
+uint32_t wifiJoinTries = 0;       // attempts needed to join Wi-Fi at boot
 uint32_t mqttDownSinceMs = 0;
 
 // ---------------------------------------------------------------------------
@@ -468,6 +469,7 @@ void handleApiStatus() {
   doc["motion"] = motionActive;
   doc["lastMotionAgoMs"] = lastMotionStartMs < 0 ? -1 : (int64_t)millis() - lastMotionStartMs;
   doc["uptimeMs"] = (uint32_t)millis();
+  doc["wifiJoinTries"] = wifiJoinTries;
   doc["mqttDrops"] = mqttConnects ? mqttConnects - 1 : 0;
   doc["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
   doc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "";
@@ -728,6 +730,29 @@ void setupWebServer() {
 bool shouldSaveWifiConfig = false;
 void saveWifiConfigCallback() { shouldSaveWifiConfig = true; }
 
+// Keeps trying the saved network. A single attempt often fails right after a
+// restart, and going straight to the portal would take the sensor offline.
+static const uint32_t WIFI_JOIN_TOTAL_MS = 5UL * 60UL * 1000UL;
+static const uint32_t WIFI_JOIN_TRY_MS = 15000;
+
+bool joinSavedWifi() {
+  uint32_t startMs = millis();
+  while (millis() - startMs < WIFI_JOIN_TOTAL_MS) {
+    wifiJoinTries++;
+    Serial.printf("[WiFi] joining saved network, try %lu\n", (unsigned long)wifiJoinTries);
+    WiFi.begin(); // no arguments = saved credentials
+    uint32_t tryMs = millis();
+    while (millis() - tryMs < WIFI_JOIN_TRY_MS) {
+      if (WiFi.status() == WL_CONNECTED) return true;
+      updateLed();
+      delay(50);
+    }
+    WiFi.disconnect();
+    delay(500);
+  }
+  return false;
+}
+
 void setupWifi() {
   char nameBuf[40];
   char hostBuf[64];
@@ -754,15 +779,22 @@ void setupWifi() {
   wm.addParameter(&p_port);
   wm.addParameter(&p_user);
   wm.addParameter(&p_pass);
-  wm.setConfigPortalTimeout(300);
 
   uint8_t mac[6];
   WiFi.macAddress(mac);
   char apName[40];
   snprintf(apName, sizeof(apName), "%s-%02X%02X", AP_NAME_PREFIX, mac[4], mac[5]);
 
-  Serial.printf("[WiFi] starting autoConnect, portal AP: %s\n", apName);
-  bool ok = wm.autoConnect(apName, AP_PASSWORD);
+  // The portal opens when no network is saved, or when the saved one can't be
+  // joined (e.g. its password changed). After it times out we restart and retry.
+  WiFi.mode(WIFI_STA);
+  bool saved = wm.getWiFiIsSaved();
+  bool ok = saved && joinSavedWifi();
+  if (!ok) {
+    Serial.printf("[WiFi] starting portal AP: %s\n", apName);
+    wm.setConfigPortalTimeout(saved ? 120 : 300);
+    ok = wm.startConfigPortal(apName, AP_PASSWORD);
+  }
   if (!ok) {
     Serial.println("[WiFi] failed to connect / portal timed out, restarting");
     ESP.restart();

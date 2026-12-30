@@ -20,7 +20,7 @@ Wi-Fi motion sensor built from an **HC-SR501 PIR module** and an **ESP32-C3**. I
 - **Settings page** for the device name, motion hold time, MQTT, an optional web login, and export or import of settings as a file.
 - **Firmware updates over Wi-Fi** from the Firmware Update page.
 - **Wi-Fi setup portal** on first boot, so no Wi-Fi details are stored in the code.
-- **Self-recovery:** the device restarts if Wi-Fi or MQTT stays down for 5 minutes.
+- **Self-recovery:** the device restarts if Wi-Fi or MQTT stays down for 5 minutes. At start-up it keeps retrying the saved network for 5 minutes. If that fails, it opens the setup network for 2 minutes, then restarts and tries again.
 - **Status LED:** on while motion is detected, slow blink while Wi-Fi is down.
 
 ## Hardware
